@@ -85,61 +85,59 @@ def parse_subjects(raw: str) -> list[dict]:
             subjects.append({"name": canonical, "aliases": aliases, "raw": line})
     return subjects
 
-
-def extract_pdf_text(pdf_bytes: bytes, dpi: int = 200) -> str:
+def extract_pdf_text(pdf_bytes: bytes, dpi: int = 120) -> str:
     if fitz is None:
         raise RuntimeError("Chưa cài PyMuPDF (fitz) trong Python backend.")
-    chunks = []
     with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
         if doc.is_encrypted:
             raise ValueError("PDF có mật khẩu hoặc bị mã hóa.")
-        for page in doc:
-            text = page.get_text("text").strip()
-            if len(text) < 35 and pytesseract is not None and Image is not None:
-                pix = page.get_pixmap(matrix=fitz.Matrix(dpi / 72, dpi / 72), alpha=False)
-                image = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-                text = pytesseract.image_to_string(image, lang=OCR_LANG, config="--psm 3")
-            chunks.append(text)
-    return "\n\n".join(chunks)
+        if len(doc) == 0:
+            return ""
+        # Chỉ đọc trang đầu tiên (trang 1 luôn chứa tên trường, mã môn, tiêu đề đề thi)
+        page = doc[0]
+        text = page.get_text("text").strip()
+        if len(text) < 35 and pytesseract is not None and Image is not None:
+            # Giảm DPI xuống 120 để OCR trang 1 nhanh gấp 3 lần nhưng vẫn đủ rõ chữ tiêu đề
+            pix = page.get_pixmap(matrix=fitz.Matrix(dpi / 72, dpi / 72), alpha=False)
+            image = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            text = pytesseract.image_to_string(image, lang=OCR_LANG, config="--psm 6")
+        return text[:600]
 
 
 def classify_with_ollama(text: str, subjects: list[dict], model: str):
     if requests is None:
         raise RuntimeError("Chưa cài thư viện requests trong Python backend.")
-    text = text.strip()
-    if len(text) > 24000:
-        text = text[:16000] + "\n\n[... middle omitted ...]\n\n" + text[-8000:]
+    # Chỉ lấy 600 ký tự đầu của trang 1
+    text = text.strip()[:600]
     subject_lines = "\n".join(
-        f'- Tên chuẩn: {s["name"]}; tên khác: {s["aliases"] or "không có"}'
+        f'- {s["name"]} ({s["aliases"]})' if s["aliases"] else f'- {s["name"]}'
         for s in subjects
     )
-    prompt = f"""
-Bạn là bộ phân loại đề thi. Chỉ được chọn MỘT môn trong danh sách được cung cấp.
-Hiểu các tên viết tắt, tiếng Việt/Anh và tên tương đương; dựa chủ yếu vào nội dung câu hỏi,
-không chỉ dựa vào tên file. Nếu không đủ bằng chứng, chọn chính xác "Chưa xác định".
-Không tự tạo môn mới. Trả lời JSON hợp lệ, không markdown, theo schema:
-{{"subject":"tên chuẩn hoặc Chưa xác định","confidence":0.0,"reason":"lý do ngắn bằng tiếng Việt"}}
-confidence là số từ 0 đến 1, không cần giả vờ chắc chắn.
+    prompt = f"""Chọn 1 môn khớp nhất với đoạn đầu đề thi dưới đây. Nếu không chắc, chọn "Chưa xác định".
+Trả về JSON đúng mẫu: {{"subject":"tên môn","confidence":0.9,"reason":"tối đa 6 từ"}}
 
-DANH SÁCH MÔN:
+MÔN HỌC:
 {subject_lines}
 
-NỘI DUNG PDF:
-{text}
-"""
+NỘI DUNG TRANG 1:
+{text}"""
     response = requests.post(
         f"{OLLAMA_URL.rstrip('/')}/api/chat",
         json={
             "model": model,
             "stream": False,
             "format": "json",
+            "think": False,  # Tắt suy luận dài dòng (Qwen3 / DeepSeek)
             "messages": [
-                {"role": "system", "content": "Phân loại chính xác, không bịa. Chỉ trả JSON."},
+                {"role": "system", "content": "Chỉ trả về JSON ngắn gọn."},
                 {"role": "user", "content": prompt},
             ],
-            "options": {"temperature": 0},
+            "options": {
+                "temperature": 0,
+                "num_predict": 60,  # Dừng sinh ngay sau khi xong JSON
+            },
         },
-        timeout=600,
+        timeout=60,
     )
     response.raise_for_status()
     content = response.json().get("message", {}).get("content", "")
@@ -152,12 +150,11 @@ NỘI DUNG PDF:
         confidence = max(0.0, min(1.0, float(data.get("confidence", 0))))
     except (TypeError, ValueError):
         confidence = 0.0
-    reason = str(data.get("reason", "")).strip()[:500]
+    reason = str(data.get("reason", "")).strip()[:200]
     if confidence < 0.55:
         selected = "Chưa xác định"
-        reason = (reason + " (Độ tin cậy thấp; đưa vào mục cần kiểm tra.)").strip()
+        reason = (reason + " (Độ tin cậy thấp)").strip()
     return selected, confidence, reason
-
 
 @app.get("/api/health")
 def health():
